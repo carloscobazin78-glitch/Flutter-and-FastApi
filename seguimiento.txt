@@ -1,0 +1,655 @@
+1-FastApi
+-instalamos la virtualizacion:
+-python -m venv venv
+
+creamos un archivo main.py :
+import os
+import uuid
+import datetime
+import filetype
+from fastapi import (
+    FastAPI, HTTPException, Depends,
+    UploadFile, File, Form, Header
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from passlib.context import CryptContextexit
+from jose import jwt, JWTError
+from sqlalchemy import (
+    create_engine, Column, Integer, String, TIMESTAMP,
+    Text, ForeignKey, DECIMAL
+)
+from sqlalchemy.orm import declarative_base, sessionmaker, Session
+
+# ======================================================
+# CONFIGURACIÓN DB
+# ======================================================
+DATABASE_URL = "mysql+pymysql://root@localhost/paquexpress"
+
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, future=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+# ======================================================
+# MODELOS SQLALCHEMY
+# ======================================================
+class Agente(Base):
+    __tablename__ = "agente"
+    id = Column(Integer, primary_key=True, index=True)
+    nombre = Column(String(150), nullable=False)
+    email = Column(String(255), unique=True, nullable=False)
+    password_hash = Column(String(255), nullable=False)
+    creado_at = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+
+
+class Paquete(Base):
+    __tablename__ = "paquete"
+    id = Column(Integer, primary_key=True, index=True)
+    descripcion = Column(Text)
+    direccion_dest = Column(String(300), nullable=False)
+    peso = Column(DECIMAL(6, 2))
+    estado = Column(String(20), default="pendiente")
+
+
+class DeliveriesEvidence(Base):
+    __tablename__ = "deliveries_evidence"
+    id = Column(Integer, primary_key=True, index=True)
+    package_id = Column(Integer, ForeignKey("paquete.id"))
+    latitude = Column(DECIMAL(10, 7))
+    longitude = Column(DECIMAL(10, 7))
+    image = Column(Text)
+    date = Column(TIMESTAMP, default=datetime.datetime.utcnow)
+
+# ======================================================
+# CONFIG SEGURIDAD
+# ======================================================
+SECRET_KEY = "TU_SECRET_AQUI_CAMBIAR"
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60
+pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# ======================================================
+# FASTAPI
+# ======================================================
+app = FastAPI(title="Paquexpress API")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ✅ Servir imágenes desde /uploads
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+
+# ======================================================
+# DEPENDENCIA DB
+# ======================================================
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# ======================================================
+# AUTH
+# ======================================================
+def create_access_token(data: dict, expires_delta: int = ACCESS_TOKEN_EXPIRE_MINUTES):
+    to_encode = data.copy()
+    expire = datetime.datetime.utcnow() + datetime.timedelta(minutes=expires_delta)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def auth_user(authorization: str = Header(None, convert_underscores=False)):
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Falta el header Authorization")
+
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Formato inválido: usa Bearer <token>")
+
+    token = authorization.split(" ")[1]
+
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get("sub")
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="Token inválido")
+        return int(user_id)
+
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Token expirado o inválido")
+
+# ======================================================
+# Pydantic models
+# ======================================================
+class RegisterIn(BaseModel):
+    nombre: str
+    email: str
+    password: str
+
+
+class LoginIn(BaseModel):
+    email: str
+    password: str
+
+# ======================================================
+# ENDPOINTS
+# ======================================================
+@app.post("/register")
+def register(data: RegisterIn, db: Session = Depends(get_db)):
+    if db.query(Agente).filter(Agente.email == data.email).first():
+        raise HTTPException(status_code=400, detail="Email ya registrado")
+
+    hashed = pwd_ctx.hash(data.password)
+    nuevo = Agente(nombre=data.nombre, email=data.email, password_hash=hashed)
+
+    db.add(nuevo)
+    db.commit()
+    db.refresh(nuevo)
+
+    return {"msg": "Usuario registrado correctamente"}
+
+
+@app.post("/login")
+def login(data: LoginIn, db: Session = Depends(get_db)):
+    user = db.query(Agente).filter(Agente.email == data.email).first()
+
+    if not user:
+        raise HTTPException(status_code=400, detail="Usuario no encontrado")
+
+    if not pwd_ctx.verify(data.password, user.password_hash):
+        raise HTTPException(status_code=400, detail="Contraseña incorrecta")
+
+    token = create_access_token({"sub": str(user.id)})
+
+    return {"access_token": token, "token_type": "bearer"}
+
+
+@app.get("/paquetes")
+def list_paquetes(user_id: int = Depends(auth_user), db: Session = Depends(get_db)):
+    return db.query(Paquete).filter(Paquete.estado != "entregado").all()
+
+# ======================================================
+# ENDPOINT /deliver (MULTIPART)
+# ======================================================
+
+UPLOAD_DIR = "uploads"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+MAX_FILE_SIZE_MB = 5
+ALLOWED_FORMATS = {"jpeg", "jpg", "png"}
+
+
+@app.post("/deliver", status_code=201)
+async def deliver(
+    package_id: int = Form(...),
+    latitude: float = Form(...),
+    longitude: float = Form(...),
+    file: UploadFile = File(...),
+    user_id: int = Depends(auth_user),
+    db: Session = Depends(get_db),
+):
+    paquete = db.query(Paquete).filter(Paquete.id == package_id).first()
+    if not paquete:
+        raise HTTPException(status_code=404, detail="Paquete no encontrado")
+
+    if not (-90 <= latitude <= 90):
+        raise HTTPException(status_code=400, detail="Latitud fuera de rango")
+    if not (-180 <= longitude <= 180):
+        raise HTTPException(status_code=400, detail="Longitud fuera de rango")
+
+    contents = await file.read()
+
+    size_mb = len(contents) / (1024 * 1024)
+    if size_mb > MAX_FILE_SIZE_MB:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Imagen demasiado grande ({size_mb:.2f} MB). Máximo: {MAX_FILE_SIZE_MB} MB"
+        )
+
+    kind = filetype.guess(contents)
+    if kind is None or kind.extension not in ALLOWED_FORMATS:
+        raise HTTPException(status_code=400, detail="Sólo se permiten imágenes JPG o PNG")
+
+    detected_format = kind.extension
+    filename = f"{uuid.uuid4().hex}.{detected_format}"
+    file_path = os.path.join(UPLOAD_DIR, filename)
+
+    with open(file_path, "wb") as f:
+        f.write(contents)
+    await file.close()
+
+    evidencia = DeliveriesEvidence(
+        package_id=package_id,
+        latitude=latitude,
+        longitude=longitude,
+        image=f"/uploads/{filename}",
+    )
+
+    db.add(evidencia)
+    paquete.estado = "entregado"
+    db.commit()
+    db.refresh(evidencia)
+
+    return {
+        "msg": "Entrega registrada con éxito",
+        "foto": evidencia.image,
+        "evidence_id": evidencia.id
+    }
+
+
+@app.get("/deliveries")
+def listar_entregas(user_id: int = Depends(auth_user), db: Session = Depends(get_db)):
+    evidencias = db.query(DeliveriesEvidence).order_by(DeliveriesEvidence.id.desc()).all()
+    return [
+        {
+            "id": e.id,
+            "package_id": e.package_id,
+            "latitude": float(e.latitude),
+            "longitude": float(e.longitude),
+            "image": e.image,
+            "date": e.date,
+        }
+        for e in evidencias
+    ]
+
+
+@app.get("/me")
+def get_current_user(user_id: int = Depends(auth_user), db: Session = Depends(get_db)):
+    user = db.query(Agente).filter(Agente.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    return {
+        "id": user.id,
+        "nombre": user.nombre,
+        "email": user.email,
+        "creado_at": user.creado_at,
+    }
+
+# ======================================================
+# CREAR TABLAS
+# ======================================================
+Base.metadata.create_all(bind=engine)
+
+-activamos la virtualizacion: 
+-venv\Scripts\activate
+uvicorn main:app --reload
+
+
+2-flutter:
+creamos una carpeta flutter:
+comando: flutter create (nombre de la carpeta)
+
+-hacemos un archivo dentro de lib/home.dart:
+import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:geolocator/geolocator.dart';
+import 'main.dart';
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  List paquetes = [];
+  int? paqueteSeleccionado;
+
+  XFile? imagen;
+  Uint8List? imagenBytes;
+
+  double latitude = 0.0;
+  double longitude = 0.0;
+
+  @override
+  void initState() {
+    super.initState();
+    cargarPaquetes();
+  }
+
+  Future<void> cargarPaquetes() async {
+    SharedPreferences prefs = await SharedPreferences.getInstance();
+    String? token = prefs.getString("token");
+
+    final url = Uri.parse("$API_BASE/paquetes");
+
+    final response = await http.get(
+      url,
+      headers: {"Authorization": "Bearer $token"},
+    );
+
+    if (response.statusCode == 200) {
+      setState(() {
+        paquetes = json.decode(response.body);
+      });
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Error al cargar paquetes: ${response.body}")),
+      );
+    }
+  }
+
+  /// ✔ FUNCIONA EN WINDOWS Y WEB
+  Future<void> tomarFoto() async {
+    final picker = ImagePicker();
+    imagen = await picker.pickImage(source: ImageSource.gallery);
+
+    if (imagen != null) {
+      imagenBytes = await imagen!.readAsBytes();
+      setState(() {});
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("No se seleccionó ninguna imagen")),
+      );
+    }
+  }
+
+  /// ✔ GPS REAL EN WEB — SIN GPS EN WINDOWS
+  Future<void> obtenerGPS() async {
+    try {
+      // Verifica permisos
+      LocationPermission permiso = await Geolocator.checkPermission();
+
+      if (permiso == LocationPermission.denied ||
+          permiso == LocationPermission.deniedForever) {
+        permiso = await Geolocator.requestPermission();
+      }
+
+      // Stream en tiempo real (Chrome Web)
+      Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 1,
+        ),
+      ).listen((Position pos) {
+        setState(() {
+          latitude = pos.latitude;
+          longitude = pos.longitude;
+        });
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("GPS activado ✔")),
+      );
+
+    } catch (e) {
+      // Si falla (ej. Windows) usamos 0,0
+      latitude = 0.0;
+      longitude = 0.0;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("GPS no disponible. Usando 0,0. Error: $e")),
+      );
+
+      setState(() {});
+    }
+  }
+
+  Future<void> enviarEntrega() async {
+    if (paqueteSeleccionado == null || imagenBytes == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Faltan datos para enviar la entrega")),
+      );
+      return;
+    }
+
+    SharedPreferences prefs = await SharedPreferences.getInstance();
+    String? token = prefs.getString("token");
+
+    var request = http.MultipartRequest(
+      'POST',
+      Uri.parse("$API_BASE/deliver"),
+    );
+
+    request.headers["Authorization"] = "Bearer $token";
+    request.fields["package_id"] = paqueteSeleccionado.toString();
+    request.fields["latitude"] = latitude.toString();
+    request.fields["longitude"] = longitude.toString();
+
+    request.files.add(
+      http.MultipartFile.fromBytes(
+        'file',
+        imagenBytes!,
+        filename: imagen?.name ?? "foto.jpg",
+      ),
+    );
+
+    var response = await request.send();
+    var respStr = await response.stream.bytesToString();
+
+    if (response.statusCode == 200) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Paquete entregado correctamente ✔")),
+      );
+
+      imagen = null;
+      imagenBytes = null;
+      paqueteSeleccionado = null;
+
+      cargarPaquetes();
+      setState(() {});
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Error al enviar ❌: $respStr")),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Entregas")),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: ListView(
+          children: [
+            const Text("Selecciona un paquete:"),
+            DropdownButton<int>(
+              isExpanded: true,
+              value: paqueteSeleccionado,
+              hint: const Text("Paquetes"),
+              items: paquetes.map<DropdownMenuItem<int>>((p) {
+                return DropdownMenuItem<int>(
+                  value: p["id"],
+                  child: Text("${p["id"]} - ${p["direccion_dest"]}"),
+                );
+              }).toList(),
+              onChanged: (v) {
+                setState(() => paqueteSeleccionado = v);
+              },
+            ),
+
+            const SizedBox(height: 20),
+            ElevatedButton(
+              onPressed: tomarFoto,
+              child: const Text("Seleccionar foto"),
+            ),
+
+            imagenBytes != null
+                ? Image.memory(imagenBytes!, height: 180)
+                : Container(),
+
+            const SizedBox(height: 20),
+            ElevatedButton(
+              onPressed: obtenerGPS,
+              child: const Text("Obtener GPS"),
+            ),
+
+            Text("Lat: $latitude, Lng: $longitude"),
+
+            const SizedBox(height: 30),
+            ElevatedButton(
+              onPressed: enviarEntrega,
+              child: const Text("Paquete entregado"),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+-lib/login_page:
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'home.dart';
+import 'main.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class LoginPage extends StatefulWidget {
+  const LoginPage({super.key});
+
+  @override
+  State<LoginPage> createState() => _LoginPageState();
+}
+
+class _LoginPageState extends State<LoginPage> {
+  final txtUser = TextEditingController();
+  final txtPass = TextEditingController();
+  bool loading = false;
+
+  Future<void> login() async {
+    if (txtUser.text.isEmpty || txtPass.text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Por favor ingresa email y contraseña")),
+      );
+      return;
+    }
+
+    setState(() => loading = true);
+
+    try {
+      final url = Uri.parse("$API_BASE/login");
+
+      final response = await http.post(
+        url,
+        headers: {"Content-Type": "application/json"},
+        body: jsonEncode({
+          "email": txtUser.text.trim(),
+          "password": txtPass.text.trim(),
+        }),
+      );
+
+      if (response.statusCode == 200) {
+        final data = json.decode(response.body);
+
+        if (data["access_token"] == null) {
+          throw Exception("No se recibió token desde el servidor");
+        }
+
+        SharedPreferences prefs = await SharedPreferences.getInstance();
+        await prefs.setString("token", data["access_token"]);
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (context) => const HomePage()),
+        );
+      } else {
+        final error = json.decode(response.body);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text("Error: ${error["detail"]}"),
+          ),
+        );
+      }
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("Error de conexión: $e")),
+      );
+    }
+
+    setState(() => loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: ListView(
+          children: [
+            const SizedBox(height: 40),
+            const Text("Login", style: TextStyle(fontSize: 28)),
+
+            const SizedBox(height: 20),
+            const Text("Email"),
+            TextField(controller: txtUser),
+
+            const SizedBox(height: 15),
+            const Text("Password"),
+            TextField(controller: txtPass, obscureText: true),
+
+            const SizedBox(height: 30),
+            ElevatedButton(
+              onPressed: loading ? null : login,
+              child:
+                  loading ? const CircularProgressIndicator() : const Text("Entrar"),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+-lib/main.dart:
+import 'package:flutter/material.dart';
+import 'login_page.dart';
+
+void main() {
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: LoginPage(),
+    );
+  }
+}
+
+// SI USAS EMULADOR:
+const API_BASE = "http://127.0.0.1:8000";
+
+
+// SI USAS CELULAR REAL, CAMBIAR POR TU IP LOCAL
+// const API_BASE = "http://192.168.x.x:8000";
+
+
+pus
+Librerías ha instalar:
+Flutter
+dependencies:
+  flutter:
+    sdk: flutter
+
+  http: ^1.2.0   # Para consumir APIs REST
+  shared_preferences: ^2.2.2 # Para guardar el token localmente
+  image_picker: ^1.0.7     # Para tomar fotos con la cámara
+  geolocator: ^10.1.0     # Para obtener ubicación GPS
+
+FastApi:
+pip install fastapi uvicorn
+pip install sqlalchemy
+pip install pymysql
+pip install passlib[bcrypt]
+pip install python-jose
+
+
